@@ -1,0 +1,104 @@
+name: Render Sapi Susu
+
+on:
+  workflow_dispatch:
+    inputs:
+      kualitas:
+        description: "draft = cepat (540x960) | final = 1080x1920, sangat lama"
+        type: choice
+        options: [draft, final]
+        default: draft
+      model:
+        description: "Opsional: path model sapi di repo, mis. models/sapi.glb (kosongkan = sapi prosedural)"
+        type: string
+        default: ""
+
+env:
+  BLENDER_VERSION: "4.2.0"
+  BLENDER_SERIES: "Blender4.2"
+  TOTAL_FRAMES: "300"
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.mk.outputs.matrix }}
+    steps:
+      - id: mk
+        env:
+          Q: ${{ inputs.kualitas }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          size = 50 if os.environ["Q"] == "draft" else 10   # frame per job
+          total = int(os.environ["TOTAL_FRAMES"])
+          m = [{"start": s, "end": min(s + size - 1, total)} for s in range(1, total + 1, size)]
+          print("matrix=" + json.dumps(m))
+          PY
+
+  render:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pasang pustaka sistem untuk Blender
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y libxi6 libxrender1 libxkbcommon0 libsm6 libgl1 libxxf86vm1 libxfixes3 libegl1
+
+      - name: Cache Blender
+        id: bcache
+        uses: actions/cache@v4
+        with:
+          path: blender-dist
+          key: blender-${{ env.BLENDER_VERSION }}-linux
+
+      - name: Unduh Blender
+        if: steps.bcache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p blender-dist
+          wget -q "https://download.blender.org/release/${BLENDER_SERIES}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" -O blender.tar.xz
+          tar -xf blender.tar.xz -C blender-dist --strip-components=1
+
+      - name: Render frame ${{ matrix.start }} - ${{ matrix.end }}
+        env:
+          SAPI_DRAFT: ${{ inputs.kualitas == 'draft' && '1' || '0' }}
+          SAPI_MODEL: ${{ inputs.model != '' && format('{0}/{1}', github.workspace, inputs.model) || '' }}
+        run: |
+          mkdir -p frames
+          ./blender-dist/blender -b -P sapi_susu_realistis.py \
+            -s ${{ matrix.start }} -e ${{ matrix.end }} \
+            -o "$GITHUB_WORKSPACE/frames/frame_####" -F PNG -a
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.start }}
+          path: frames/
+          retention-days: 3
+
+  combine:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: frames
+
+      - name: Gabungkan menjadi video
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y ffmpeg
+          ls frames | wc -l
+          ffmpeg -y -framerate 30 -i frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p -crf 18 sapi_susu.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sapi_susu_video
+          path: sapi_susu.mp4
